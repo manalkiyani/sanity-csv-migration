@@ -1,16 +1,44 @@
 import { htmlToBlocks } from '@portabletext/block-tools'
-import csv from 'csv-parser'
-import fs from 'fs'
 import { JSDOM } from 'jsdom'
 import sanityImport from '@sanity/import'
 import { v4 as uuid } from 'uuid'
 import { writeClient } from './lib/client.js'
 import { defaultSchema } from './schemas/block-content-type.js'
+import { fetchCategories } from './fetch-categories.js'
+import { readFile } from 'fs/promises'
+import https from 'https'
+import url from 'url'
+const articles = JSON.parse(await readFile(new URL('./articles.json', import.meta.url)))
 
 const thumbanilBaseUrl = 'https://sarmaaya-images.s3.amazonaws.com/img/blog'
 const authorRef = '7590dcae-0baf-4dae-ba31-baee3079a8a7'
-const csvHeaders = ['title', 'thumbnail', 'subTitle', 'body', 'tags', 'publishedAt']
 
+function validImage(imageUrl, callback) {
+  const parsedUrl = url.parse(imageUrl)
+  const options = {
+    host: parsedUrl.hostname,
+    port: 443,
+    path: parsedUrl.path,
+    method: 'GET',
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (compatible; ImageChecker/1.0)',
+    },
+  }
+  const req = https.request(options, function (res) {
+    if (res.statusCode === 200) {
+      // console.log(res.statusCode)
+      callback(true)
+    } else {
+      callback(false)
+    }
+  })
+
+  req.on('error', function (error) {
+    console.log(error)
+    callback(false)
+  })
+  req.end()
+}
 // Function to generate slug from the title
 function generateSlug(title) {
   return title
@@ -19,10 +47,10 @@ function generateSlug(title) {
     .replace(/(^-|-$)/g, '')
 }
 
-async function uploadImage(url) {
-  console.log('uploading....')
+async function uploadImage(url, pageTitle) {
   if (!url || !url.startsWith('https://')) return null
   try {
+    console.log('uploading..')
     const response = await fetch(url)
 
     const arrayBuffer = await response.arrayBuffer()
@@ -33,7 +61,7 @@ async function uploadImage(url) {
     })
     return asset._id
   } catch (error) {
-    console.error('Error uploading image:', error.message)
+    console.error('Error uploading image:', error.message, ' ', pageTitle)
     return null
   }
 }
@@ -54,11 +82,12 @@ function convertHTMLSync(source, fieldName, processImage = false) {
             const src = el.getAttribute('src')
             const alt = el.getAttribute('alt') || ''
 
+            //check if image exists
             return block({
               _type: 'image',
               asset: {
                 _type: 'reference',
-                _ref: src, // src as a temporary placeholder
+                _ref: src,
               },
               caption: alt,
             })
@@ -100,14 +129,12 @@ function convertHTMLSync(source, fieldName, processImage = false) {
   })
 }
 
-async function htmlToPortableText(html) {
+async function htmlToPortableText(html, pageTitle) {
   if (!html || html.trim() === '') {
     return []
   }
 
   try {
-    console.log('Converting HTML to Portable Text...')
-
     const blockContentType = defaultSchema
       .get('article')
       .fields.find((field) => field.name === 'body').type
@@ -116,18 +143,33 @@ async function htmlToPortableText(html) {
       throw new Error('blockContent type not found in schema')
     }
 
+    const validBlocks = []
     const blocks = convertHTMLSync(html, 'body', true)
 
     await Promise.all(
       blocks.map(async (block) => {
         if (block._type === 'image' && block.asset._ref) {
-          const uploadedImageId = await uploadImage(block.asset._ref)
-          block.asset._ref = uploadedImageId || block.asset._ref
+          // Convert validImage callback to Promise
+          const isValid = await new Promise((resolve) => {
+            validImage(block.asset._ref, resolve)
+          })
+
+          if (isValid) {
+            const uploadedImageId = await uploadImage(block.asset._ref, pageTitle)
+            console.log('uploadedImageId', uploadedImageId)
+            block.asset._ref = uploadedImageId || block.asset._ref
+            validBlocks.push(block) // Keep valid blocks
+          } else {
+            console.log('isvalid', isValid)
+          }
+          // Invalid blocks are automatically excluded
+        } else {
+          validBlocks.push(block) // Keep non-image blocks
         }
       })
     )
-    console.log('Conversion successful')
-    return blocks
+
+    return validBlocks // Return validBlocks, not blocks
   } catch (error) {
     console.warn(`Failed to convert HTML to Portable Text: ${error.message}`)
     return [
@@ -149,34 +191,43 @@ async function htmlToPortableText(html) {
   }
 }
 
+function getCategoryId(category, categories) {
+  return categories.find((cat) => cat.slug.current === category)?._id || ''
+}
+
 // Function to convert JSON data to Sanity documents
 const jsonToSanityDoc = async (articles) => {
+  const categories = await fetchCategories()
   const documents = []
-
-  for (let i = 0; i < articles.length - 104; i++) {
+  //14
+  for (let i = 0; i < articles.length; i++) {
     const article = articles[i]
 
-    const thumbnailUrl = `${thumbanilBaseUrl}/${article.thumbnail}`
-    const portableTextBody = await htmlToPortableText(article.body)
-    const document = {
-      _id: uuid(),
-      _type: 'article',
-      title: article.title,
-      slug: {
-        _type: 'slug',
-        current: generateSlug(article.title),
-      },
-      subTitle: article.subTitle,
-      author: {
-        _ref: authorRef,
-        _type: 'reference',
-      },
-      thumbnail: thumbnailUrl,
-      body: portableTextBody,
-      publishedAt: new Date(article.publishedAt).toISOString(),
-    }
+    const thumbnailUrl = article.page_photo && `${thumbanilBaseUrl}/${article.page_photo}`
+    const portableTextBody = await htmlToPortableText(article.page_description, article.page_title)
+    if (thumbnailUrl !== '') {
+      const categoryRef = getCategoryId(article.category_title, categories)
+      const document = {
+        _id: uuid(),
+        _type: 'article',
+        title: article.page_title,
+        slug: {
+          _type: 'slug',
+          current: generateSlug(article.page_title),
+        },
+        subTitle: article.page_short_desc,
+        categories: [{ _key: uuid(), _type: 'reference', _ref: categoryRef }],
+        author: {
+          _ref: authorRef,
+          _type: 'reference',
+        },
+        ...(article.page_photo && { thumbnail: thumbnailUrl }),
+        body: portableTextBody,
+        publishedAt: new Date(article.update_time_stamp),
+      }
 
-    documents.push(document)
+      documents.push(document)
+    }
   }
 
   // Import all documents at once
@@ -199,48 +250,54 @@ const jsonToSanityDoc = async (articles) => {
 export async function csvToJson(filePath) {
   const articles = []
 
-  return new Promise((resolve, reject) => {
-    fs.createReadStream(filePath)
-      .pipe(csv(csvHeaders))
-      .on('data', (row) => {
-        articles.push(row)
-      })
-      .on('end', async () => {
-        console.log(`Processing ${articles.length} articles....`)
-        try {
-          await jsonToSanityDoc(articles)
-          resolve(articles)
-        } catch (error) {
-          reject(error)
-        }
-      })
-      .on('error', (error) => {
-        reject(error)
-      })
-  })
+  // return new Promise((resolve, reject) => {
+  //   fs.createReadStream(filePath)
+  //     .pipe(csv(csvHeaders))
+  //     .on('data', (row) => {
+  //       articles.push(row)
+  //     })
+  //     .on('end', async () => {
+  //       console.log(`Processing ${articles.length} articles....`)
+  // try {
+  //   await jsonToSanityDoc(articles)
+  //   resolve(articles)
+  // } catch (error) {
+  //   reject(error)
+  // }
+  // })
+  // .on('error', (error) => {
+  //   reject(error)
+  // })
+  // })
 }
 
 // Main execution
 async function main() {
-  const csvFilePath = process.argv[2]
+  // const csvFilePath = process.argv[2]
 
-  if (!csvFilePath) {
-    console.error('Please provide a CSV file path as an argument')
-    console.error('Usage: node migrate.js path/to/your/file.csv')
-    process.exit(1)
-  }
+  // if (!csvFilePath) {
+  //   console.error('Please provide a CSV file path as an argument')
+  //   console.error('Usage: node migrate.js path/to/your/file.csv')
+  //   process.exit(1)
+  // }
 
-  if (!fs.existsSync(csvFilePath)) {
-    console.error(`File not found: ${csvFilePath}`)
-    process.exit(1)
-  }
+  // if (!fs.existsSync(csvFilePath)) {
+  //   console.error(`File not found: ${csvFilePath}`)
+  //   process.exit(1)
+  // }
 
   try {
-    await csvToJson(csvFilePath)
-    console.log('Migration completed successfully!')
+    // checkImage('https://sarmaaya.pk/img/blog/net-worth.jpg', function (isValid) {
+    //   if (isValid) {
+    //     console.log('Image block created')
+    //   } else {
+    //     console.log('Image is invalid, skipping')
+    //   }
+    // })
+    await jsonToSanityDoc(articles)
+    // for (let i = 0; i < articles.length; i++) {}
   } catch (error) {
     console.error('Migration failed:', error)
-    process.exit(1)
   }
 }
 
